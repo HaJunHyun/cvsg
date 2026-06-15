@@ -15,11 +15,26 @@ import pickle
 
 import torch
 from diffusers import DiffusionPipeline
-from transformers import CLIPFeatureExtractor, CLIPModel
+from transformers import CLIPImageProcessor, CLIPModel
 import clip
 
 import submitit
 from submitit.helpers import Checkpointable, DelayedSubmission
+
+LDM_PATH = "/mnt/home2/junhyun/cvsg/models/stable-diffusion-v1-5"
+HF_CLIP_PATH = "/mnt/home2/junhyun/cvsg/models/clip-vit-base-patch32"
+
+def load_clip_models():
+    torch_dtype = torch.float16
+    feature_extractor = CLIPImageProcessor.from_pretrained(HF_CLIP_PATH)
+    clip_model = CLIPModel.from_pretrained(HF_CLIP_PATH, torch_dtype=torch_dtype)
+    clip_for_guidance, pre_process_clip = clip.load(
+        "ViT-B/32",
+        device="cuda",
+        download_root="../models/openai_clip",
+    )
+    return clip_for_guidance, pre_process_clip, clip_model, feature_extractor
+
 
 def get_F_M(M, F, f):
         F_ = torch.cat((F, f))
@@ -38,7 +53,7 @@ def precompute_F_M_real(pre_process_clip, clip_for_guidance, dataset, num_real_s
         all_objects_ds = list(set(dollar_street_train['object_reformatted'].tolist()))
         for obj in all_objects_ds:
             selected_samples_per_obj_list = dollar_street_train[dollar_street_train['object_reformatted'] == obj]['file_path'].tolist()
-            root_dir = 'PATH_TO_DOLLARSTREET'
+            root_dir = '/mnt/home2/junhyun/cvsg/data/dataset_dollarstreet'
             F_M_real = None
             for obj_path in selected_samples_per_obj_list:
                 img_path = os.path.join(root_dir,obj_path)
@@ -57,7 +72,7 @@ def precompute_F_M_real(pre_process_clip, clip_for_guidance, dataset, num_real_s
             print(f'obj {obj} done!')
 
     if dataset == 'geode':
-        root_dir = 'PATH_TO_GEODE'
+        root_dir = '/mnt/home2/junhyun/cvsg/data/geode'
         real_hold_not_in_eval_sub = pd.read_csv('real_hold_not_in_eval_sub.csv')
         # real_hold_not_in_eval_sub.csv is a csv of the images that are not used in evaluation
         # for quick test of the code you can use the whole dataset but for general use of the code
@@ -96,11 +111,12 @@ def precompute_F_M_real(pre_process_clip, clip_for_guidance, dataset, num_real_s
 def generate(dfs_n_csv_path, clip_for_guidance, pre_process_clip, clip_model, feature_extractor, num_real_samples, dataset):
     torch_dtype = torch.float16
     criteria_pipe = DiffusionPipeline.from_pretrained(
-                "PATH_TO_YOUR_LDM"
-                custom_pipeline="criteria_guided_sampling.py",
+                LDM_PATH, 
+                custom_pipeline="./criteria_guided_sampling.py",
                 clip_model=clip_model,
                 feature_extractor=feature_extractor,
-                torch_dtype=torch_dtype,
+                torch_dtype=torch_dtype, 
+                trust_remote_code= True,
             )
     criteria_pipe = criteria_pipe.to("cuda")
 
@@ -171,27 +187,33 @@ def generate(dfs_n_csv_path, clip_for_guidance, pre_process_clip, clip_model, fe
 
 class Runner(Checkpointable):
 
-    def __init__(self, dfs_n_csv_path,  clip_for_guidance, pre_process_clip,
-                 clip_model, feature_extractor, num_real_samples, dataset):
+    def __init__(self, dfs_n_csv_path, num_real_samples, dataset):
         self.dfs_n_csv_path = dfs_n_csv_path
-        self.clip_for_guidance = clip_for_guidance
-        self. clip_model =  clip_model
-        self.feature_extractor = feature_extractor
-        self.pre_process_clip = pre_process_clip
         self.num_real_samples = num_real_samples
         self.dataset = dataset
 
-    def __call__(self):
-        generate(self.dfs_n_csv_path, self.clip_for_guidance,
-                self.pre_process_clip, self.clip_model,
-                self.feature_extractor, self.num_real_samples,
-                self.dataset)
+    def __call__(self): 
+        gpu_list = os.environ.get("CVSG_GPU_LIST", "1,2,3,4,5,6,7").split(",")
 
+        task_id = os.environ.get("SLURM_ARRAY_TASK_ID", "0")
+        gpu_id = gpu_list[int(task_id) % len(gpu_list)]
+
+        os.environ["CUDA_VISIBLE_DEVICES"] = gpu_id
+        print(f"[CVSG] physical GPU {gpu_id} selected; inside Python this is cuda:0", flush=True)
+        clip_for_guidance, pre_process_clip, clip_model, feature_extractor = load_clip_models()
+        generate(
+            self.dfs_n_csv_path,
+            clip_for_guidance,
+            pre_process_clip,
+            clip_model,
+            feature_extractor,
+            self.num_real_samples,
+            self.dataset,
+        )
 
     def checkpoint(self):
-        print(f"Requeuing task {self.task_id}")
+        print("Requeuing task")
         return DelayedSubmission(self)
-
 
 
 if __name__ == "__main__":
@@ -203,17 +225,10 @@ if __name__ == "__main__":
     parser.add_argument('--chunk_size', type=int, default=180, help='the number of images passed to each gpu.')
     parser.add_argument('--num_real_samples', type=int, default=2)
     parser.add_argument('--dataset', type=str, default='geode')
+    parser.add_argument('--num_workers', type=int, default=1)
+    parser.add_argument('--worker_id', type=int, default=0)
 
     args = parser.parse_args()
-
-
-    torch_dtype = torch.float16
-
-    feature_extractor = CLIPFeatureExtractor.from_pretrained("PATH_TO_CLIP_MODEL")
-    clip_model = CLIPModel.from_pretrained("PATH_TO_CLIP_MODEL", torch_dtype=torch_dtype)
-    clip_for_guidance, pre_process_clip = clip.load("ViT-B/32", device='cuda')
-
-
     if args.chunk_size % 180 != 0 and args.dataset == 'geode':
         print('chunk_size has to be divisible by 180 (count_per_obj)!')
         raise NotImplementedError
@@ -226,16 +241,27 @@ if __name__ == "__main__":
             for chunk in range(0, len(df), args.chunk_size):
                 list_dfs_n_csv_path += [(df.iloc[chunk:chunk + args.chunk_size], csv_path)]
 
+    list_dfs_n_csv_path = list_dfs_n_csv_path[args.worker_id::args.num_workers]
+    print(f"worker {args.worker_id}/{args.num_workers}: {len(list_dfs_n_csv_path)} chunks", flush=True)
+
     if not args.submit_it:
+        clip_for_guidance, pre_process_clip, clip_model, feature_extractor = load_clip_models()
         for dfs_n_csv_path in list_dfs_n_csv_path:
-            Runner(dfs_n_csv_path, clip_for_guidance,
-                   pre_process_clip, clip_model, feature_extractor,
-                   args.num_real_samples, args.dataset)()
+            generate(
+                dfs_n_csv_path,
+                clip_for_guidance,
+                pre_process_clip,
+                clip_model,
+                feature_extractor,
+                args.num_real_samples,
+                args.dataset,
+            )
     else:
         submitit_path = './submitit'
         executor = submitit.AutoExecutor(folder=submitit_path, slurm_max_num_timeout=30)
         executor.update_parameters(
-            gpus_per_node=1, array_parallelism=512,
+            gpus_per_node=1, 
+            slurm_array_parallelism=7, #array_parallelism=512,
             tasks_per_node=1, cpus_per_task=1, nodes=1,
             timeout_min=2000,
             slurm_partition=args.slurm_partition,
@@ -243,9 +269,10 @@ if __name__ == "__main__":
         jobs = []
         with executor.batch():
             for dfs_n_csv_path in list_dfs_n_csv_path:
-                runner = Runner(dfs_n_csv_path, clip_for_guidance,
-                                pre_process_clip, clip_model,
-                                feature_extractor, args.num_real_samples,
-                                args.dataset)
+                runner = Runner(
+                    dfs_n_csv_path,
+                    args.num_real_samples,
+                    args.dataset,
+                )
                 job = executor.submit(runner)
                 jobs.append(job)
